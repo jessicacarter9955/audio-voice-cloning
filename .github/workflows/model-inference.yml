@@ -1,0 +1,54 @@
+name: Real model inference CPU
+on:
+  push:
+    paths:
+      - '.github/workflows/model-inference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resource baseline
+        run: |
+          mkdir -p evidence
+          (nproc; free -h; df -h .) | tee evidence/resources.txt
+      - name: Build native Qwen TTS CPU and download weights
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libopenblas-dev espeak-ng ffmpeg
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/ServeurpersoCom/qwentts.cpp.git upstream
+          git -C upstream rev-parse HEAD | tee evidence/commit.txt
+          cd upstream
+          bash buildcpu.sh
+          pip install huggingface_hub
+          bash models.sh
+          du -sh models
+      - name: Clone synthetic reference voice and generate new speech
+        run: |
+          cd upstream
+          espeak-ng -w reference_raw.wav 'This is a synthetic reference voice for a controlled benchmark.'
+          ffmpeg -v error -i reference_raw.wav -ar 24000 -ac 1 reference.wav
+          printf '%s' 'This is a synthetic reference voice for a controlled benchmark.' > ref.txt
+          cp reference.wav ../evidence/reference.wav
+          printf '%s' 'The new audio was generated on a processor without a graphics card.' > prompt.txt
+          /usr/bin/time -v ./build/qwen-tts --model models/qwen-talker-0.6b-base-Q8_0.gguf --codec models/qwen-tokenizer-12hz-F32.gguf --ref-wav reference.wav --ref-text ref.txt --lang English -o ../evidence/qwen-clone.wav < prompt.txt 2>&1 | tee ../evidence/metrics.txt
+          ffprobe -v error -show_entries format=duration,size -of json ../evidence/qwen-clone.wav
+      - name: Final resource snapshot
+        if: always()
+        run: (free -h; df -h .) | tee evidence/resources-final.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inference-evidence
+          path: evidence/
+          retention-days: 3
